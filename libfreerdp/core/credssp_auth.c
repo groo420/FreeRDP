@@ -410,7 +410,7 @@ BOOL credssp_auth_setup_server(rdpCredsspAuth* auth)
 	WINPR_ASSERT(auth->state == AUTH_STATE_INITIAL);
 
 	if (auth->ntlmSettingsV2->samFile || auth->ntlmSettingsV2->hashCallback ||
-	    auth->kerberosSettingsV2->keytab)
+	    auth->kerberosSettingsV2->keytab || auth->kerberosSettingsV2->acceptCallback)
 	{
 		credssp_auth_setup_auth_data(auth, &auth->identity, &winprAuthData);
 		pAuthData = &winprAuthData;
@@ -1090,6 +1090,12 @@ static BOOL credssp_auth_setup_identity(rdpCredsspAuth* auth)
 	{
 		ntlm_settings->hashCallback = peer->SspiNtlmHashCallback;
 		ntlm_settings->hashCallbackArg = peer;
+	}
+
+	if (peer && peer->SspiKerberosAcceptCallback)
+	{
+		krb_settings->acceptCallback = peer->SspiKerberosAcceptCallback;
+		krb_settings->acceptCallbackArg = peer;
 	}
 
 	if (settings->AuthenticationPackageList)

@@ -103,6 +103,7 @@ enum KERBEROS_STATE
 	KERBEROS_STATE_TGT_REP,
 	KERBEROS_STATE_AP_REQ,
 	KERBEROS_STATE_AP_REP,
+	KERBEROS_STATE_CALLBACK, /* the state is kept by acceptCallback */
 	KERBEROS_STATE_FINAL
 };
 
@@ -115,6 +116,8 @@ typedef struct KRB_CREDENTIALS_st
 	krb5_keytab keytab;
 	krb5_keytab client_keytab;
 	BOOL own_ccache; /**< Whether we created ccache, and must destroy it after use.  */
+	psSspiKerberosAcceptCallback acceptCallback; /**< Accepts clients instead of keytab */
+	void* acceptCallbackArg;
 } KRB_CREDENTIALS;
 
 struct s_KRB_CONTEXT
@@ -614,7 +617,7 @@ static SECURITY_STATUS SEC_ENTRY kerberos_AcquireCredentialsHandleA(
 		if (krb_log_exec(krb5_kt_resolve, ctx, krb_settings->keytab, &keytab))
 			goto cleanup;
 	}
-	else
+	else if (!krb_settings || !krb_settings->acceptCallback)
 	{
 		if (fCredentialUse & SECPKG_CRED_INBOUND)
 			if (krb_log_exec(krb5_kt_default, ctx, &keytab))
@@ -682,6 +685,11 @@ static SECURITY_STATUS SEC_ENTRY kerberos_AcquireCredentialsHandleA(
 	credentials->ccache = ccache;
 	credentials->keytab = keytab;
 	credentials->own_ccache = own_ccache;
+	if (krb_settings)
+	{
+		credentials->acceptCallback = krb_settings->acceptCallback;
+		credentials->acceptCallbackArg = krb_settings->acceptCallbackArg;
+	}
 
 cleanup:
 
@@ -1731,6 +1739,89 @@ static SECURITY_STATUS kerberos_unpack_context(KRB_CONTEXT* context, const SecBu
 	context->state = KERBEROS_STATE_FINAL;
 	return SEC_E_OK;
 }
+
+WINPR_ATTR_NODISCARD
+static ULONG kerberos_accept_flags(const KRB_CONTEXT* context)
+{
+	WINPR_ASSERT(context);
+
+	ULONG flags = (context->flags & 0x1F);
+	if (context->flags & SSPI_GSS_C_INTEG_FLAG)
+		flags |= ASC_RET_INTEGRITY;
+	return flags;
+}
+
+/* The keytab is not available to this process. Let the application have the tokens processed
+ * elsewhere and only import the resulting context. */
+WINPR_ATTR_NODISCARD
+static SECURITY_STATUS kerberos_accept_with_callback(KRB_CREDENTIALS* credentials,
+                                                     KRB_CONTEXT* context, const SecBuffer* input,
+                                                     SecBuffer* output, PCtxtHandle phNewContext,
+                                                     ULONG* pfContextAttr)
+{
+	const BOOL isNewContext = (context == nullptr);
+	SecBuffer packed = WINPR_C_ARRAY_INIT;
+
+	WINPR_ASSERT(credentials);
+	WINPR_ASSERT(credentials->acceptCallback);
+
+	if (!output || !output->pvBuffer)
+		return SEC_E_INVALID_TOKEN;
+
+	if (isNewContext)
+	{
+		context = kerberos_ContextNew(credentials);
+		if (!context)
+			return SEC_E_INSUFFICIENT_MEMORY;
+		context->acceptor = TRUE;
+		context->state = KERBEROS_STATE_CALLBACK;
+	}
+	else if (context->state != KERBEROS_STATE_CALLBACK)
+		return SEC_E_INVALID_TOKEN;
+
+	const ULONG capacity = output->cbBuffer;
+	SECURITY_STATUS status = credentials->acceptCallback(credentials->acceptCallbackArg,
+	                                                     isNewContext, input, output, &packed);
+	switch (status)
+	{
+		case SEC_E_OK:
+			status = kerberos_unpack_context(context, &packed);
+			if ((status == SEC_E_OK) && pfContextAttr)
+				*pfContextAttr = kerberos_accept_flags(context);
+			break;
+		case SEC_I_CONTINUE_NEEDED:
+			break;
+		default:
+			if (!IsSecurityStatusError(status))
+				status = SEC_E_INTERNAL_ERROR;
+			break;
+	}
+	winpr_znfree(packed.pvBuffer, packed.cbBuffer);
+
+	if (output->cbBuffer > capacity)
+	{
+		output->cbBuffer = capacity;
+		status = SEC_E_INTERNAL_ERROR;
+	}
+
+	if (isNewContext)
+	{
+		if (IsSecurityStatusError(status))
+		{
+			kerberos_ContextFree(context, TRUE);
+			sspi_SecureHandleInvalidate(phNewContext);
+		}
+		else
+		{
+			sspi_SecureHandleSetLowerPointer(phNewContext, context);
+			sspi_SecureHandleSetPackageId(phNewContext, SSPI_PACKAGE_KERBEROS);
+		}
+	}
+	else if (IsSecurityStatusError(status))
+		context->state = KERBEROS_STATE_INITIAL; /* accepts nothing anymore */
+
+	return status;
+}
 #endif
 
 WINPR_ATTR_NODISCARD
@@ -1769,6 +1860,10 @@ static SECURITY_STATUS SEC_ENTRY kerberos_AcceptSecurityContext(
 
 	if (!input_buffer)
 		return SEC_E_INVALID_TOKEN;
+
+	if (credentials && credentials->acceptCallback)
+		return kerberos_accept_with_callback(credentials, context, input_buffer, output_buffer,
+		                                     phNewContext, pfContextAttr);
 
 	if (!sspi_gss_unwrap_token(input_buffer, &oid, &tok_id, &input_token))
 		return SEC_E_INVALID_TOKEN;
@@ -1851,9 +1946,7 @@ static SECURITY_STATUS SEC_ENTRY kerberos_AcceptSecurityContext(
 				output_buffer->cbBuffer = 0;
 		}
 
-		*pfContextAttr = (context->flags & 0x1F);
-		if (context->flags & SSPI_GSS_C_INTEG_FLAG)
-			*pfContextAttr |= ASC_RET_INTEGRITY;
+		*pfContextAttr = kerberos_accept_flags(context);
 
 		if (context->flags & SSPI_GSS_C_SEQUENCE_FLAG)
 		{
