@@ -912,6 +912,32 @@ typedef SECURITY_STATUS (*psSspiNtlmHashCallback)(void* client,
                                                   const BYTE* randkey, const BYTE* mic,
                                                   const SecBuffer* micvalue, BYTE* ntlmhash);
 
+/** @brief Accept a Kerberos token on behalf of a process that has no access to the keytab.
+ *
+ *  When set, the Kerberos package passes every token of a client to this callback instead of
+ *  processing it. The implementation usually forwards the token to a privileged process, which
+ *  calls AcceptSecurityContext with the keytab and, once that succeeds, ExportSecurityContext.
+ *
+ *  The implementation is responsible for checking that the client is authorized.
+ *
+ *  @param arg The user supplied argument
+ *  @param firstToken \b TRUE if \b token is the first one of a new security context. The state of
+ *  a previous context, if any, must be discarded.
+ *  @param token The token as received from the client
+ *  @param reply A buffer for the token to send to the client. On input \b cbBuffer is the capacity
+ *  of \b pvBuffer, on output it must be set to the length of the reply, 0 for none.
+ *  @param context The result of ExportSecurityContext, must be set when returning \ref SEC_E_OK.
+ *  \b pvBuffer must be allocated with malloc, it is cleared and freed by the caller in any case.
+ *
+ *  @return \ref SEC_E_OK if the context is established, \ref SEC_I_CONTINUE_NEEDED if another
+ *  token of the client is required, a fitting SEC_E_* failure otherwise.
+ *
+ *  @since version 3.35.0
+ */
+typedef SECURITY_STATUS (*psSspiKerberosAcceptCallback)(void* arg, BOOL firstToken,
+                                                        const SecBuffer* token, SecBuffer* reply,
+                                                        SecBuffer* context);
+
 #if !defined(WITHOUT_WINPR_3x_DEPRECATED)
 
 struct SEC_WINPR_NTLM_SETTINGS
@@ -982,6 +1008,11 @@ typedef struct DECLSPEC_ALIGN(8) /**< @since version 3.31.0 */
 	DECLSPEC_ALIGN(8) INT32 renewLifeTime;
 	DECLSPEC_ALIGN(8) INT32 lifeTime;
 	DECLSPEC_ALIGN(8) BYTE certSha1[20];
+	DECLSPEC_ALIGN(8)
+	WINPR_ATTR_NODISCARD psSspiKerberosAcceptCallback
+	    acceptCallback; /**< Callback to accept clients without a keytab. @since version 3.35.0 */
+	DECLSPEC_ALIGN(8)
+	void* acceptCallbackArg; /**< A pointer passed to \ref acceptCallback. @since version 3.35.0 */
 } SEC_WINPR_KERBEROS_SETTINGS_V2;
 
 typedef enum WINPR_C23_ENUM_TYPE(uint32_t)

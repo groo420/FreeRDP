@@ -217,6 +217,18 @@ extern "C"
 		 * and supplementary creds (NTLM).
 		 */
 		WINPR_ATTR_NODISCARD ALIGN64 psPeerRemoteCredentials RemoteCredentials;
+
+		/**
+		 * @brief SspiKerberosAcceptCallback Function pointer that, when set, is called with the
+		 * Kerberos tokens of the client instead of processing them with
+		 * \b FreeRDP_KerberosKeytab. The first argument is the \b freerdp_peer.
+		 *
+		 * Must be set before \b Initialize. It is called from the thread that runs
+		 * \b CheckFileDescriptor and may block.
+		 *
+		 * @since version 3.35.0
+		 */
+		WINPR_ATTR_NODISCARD ALIGN64 psSspiKerberosAcceptCallback SspiKerberosAcceptCallback;
 	};
 
 	FREERDP_API void freerdp_peer_context_free(freerdp_peer* client);
