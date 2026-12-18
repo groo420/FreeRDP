@@ -1552,6 +1552,8 @@ static BOOL retrieveTgtForPrincipal(KRB_CREDENTIALS* credentials, krb5_principal
 	ret = TRUE;
 
 cleanup:
+	if (entry.principal)
+		krb5glue_free_keytab_entry_contents(credentials->ctx, &entry);
 	return ret;
 }
 
@@ -1658,7 +1660,6 @@ static SECURITY_STATUS SEC_ENTRY kerberos_AcceptSecurityContext(
 	krb5_flags ap_flags = 0;
 	krb5glue_authenticator authenticator = nullptr;
 	char* target = nullptr;
-	krb5_keytab_entry entry = WINPR_C_ARRAY_INIT;
 	krb5_creds creds = WINPR_C_ARRAY_INIT;
 
 	/* behave like windows SSPIs that don't want empty context */
@@ -1790,8 +1791,9 @@ cleanup:
 	free(target);
 	if (output_token.data)
 		krb5glue_free_data_contents(credentials->ctx, &output_token);
-	if (entry.principal)
-		krb5glue_free_keytab_entry_contents(credentials->ctx, &entry);
+	if (authenticator)
+		krb5glue_free_authenticator(credentials->ctx, authenticator);
+	krb5_free_cred_contents(credentials->ctx, &creds);
 
 	if (isNewContext)
 	{
