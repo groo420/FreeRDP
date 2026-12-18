@@ -139,7 +139,7 @@ static SECURITY_STATUS decrypt(KRB_CONTEXT* context, const BYTE* wire, size_t le
 	SecBufferDesc desc = { SECBUFFER_VERSION, 2, buffers };
 	CtxtHandle handle = WINPR_C_ARRAY_INIT;
 	sspi_SecureHandleSetLowerPointer(&handle, context);
-	sspi_SecureHandleSetUpperPointer(&handle, (void*)KERBEROS_SSP_NAME);
+	sspi_SecureHandleSetPackageId(&handle, SSPI_PACKAGE_KERBEROS);
 
 	ULONG qop = 123;
 	const SECURITY_STATUS status = kerberos_DecryptMessage(&handle, &desc, 0, &qop);
@@ -188,7 +188,7 @@ static void check_winpr_sender(KRB_CONTEXT* receiver, size_t trailer_length)
 	sender.local_seq = receiver->remote_seq;
 	CtxtHandle handle = WINPR_C_ARRAY_INIT;
 	sspi_SecureHandleSetLowerPointer(&handle, &sender);
-	sspi_SecureHandleSetUpperPointer(&handle, (void*)KERBEROS_SSP_NAME);
+	sspi_SecureHandleSetPackageId(&handle, SSPI_PACKAGE_KERBEROS);
 
 	const SECURITY_STATUS status = kerberos_EncryptMessage(&handle, 0, &desc, 0);
 	check(status == SEC_E_OK, "WinPR sender encrypt");
@@ -217,7 +217,7 @@ static void check_malformed(KRB_CONTEXT* context, krb5_context ctx, const krb5_k
 	SecBufferDesc oversized_desc = { SECBUFFER_VERSION, 2, oversized };
 	CtxtHandle handle = WINPR_C_ARRAY_INIT;
 	sspi_SecureHandleSetLowerPointer(&handle, context);
-	sspi_SecureHandleSetUpperPointer(&handle, (void*)KERBEROS_SSP_NAME);
+	sspi_SecureHandleSetPackageId(&handle, SSPI_PACKAGE_KERBEROS);
 	ULONG qop = 123;
 	check(kerberos_DecryptMessage(&handle, &oversized_desc, 0, &qop) == SEC_E_INVALID_TOKEN,
 	      "reject a length beyond krb5_data before reading data");

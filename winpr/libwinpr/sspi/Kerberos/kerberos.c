@@ -699,7 +699,7 @@ cleanup:
 	if (credentials)
 	{
 		sspi_SecureHandleSetLowerPointer(phCredential, (void*)credentials);
-		sspi_SecureHandleSetUpperPointer(phCredential, (void*)KERBEROS_SSP_NAME);
+		sspi_SecureHandleSetPackageId(phCredential, SSPI_PACKAGE_KERBEROS);
 		return SEC_E_OK;
 	}
 
@@ -1461,7 +1461,7 @@ cleanup:
 			case SEC_E_OK:
 			case SEC_I_CONTINUE_NEEDED:
 				sspi_SecureHandleSetLowerPointer(phNewContext, context);
-				sspi_SecureHandleSetUpperPointer(phNewContext, KERBEROS_SSP_NAME);
+				sspi_SecureHandleSetPackageId(phNewContext, SSPI_PACKAGE_KERBEROS);
 				break;
 			default:
 				kerberos_ContextFree(context, TRUE);
@@ -1798,7 +1798,7 @@ cleanup:
 			case SEC_E_OK:
 			case SEC_I_CONTINUE_NEEDED:
 				sspi_SecureHandleSetLowerPointer(phNewContext, context);
-				sspi_SecureHandleSetUpperPointer(phNewContext, KERBEROS_SSP_NAME);
+				sspi_SecureHandleSetPackageId(phNewContext, SSPI_PACKAGE_KERBEROS);
 				break;
 			default:
 				kerberos_ContextFree(context, TRUE);
@@ -1824,12 +1824,9 @@ static KRB_CONTEXT* get_context(PCtxtHandle phContext)
 	if (!phContext)
 		return nullptr;
 
-	TCHAR* name = sspi_SecureHandleGetUpperPointer(phContext);
-	if (!name)
+	if (sspi_SecureHandleGetPackageId(phContext) != SSPI_PACKAGE_KERBEROS)
 		return nullptr;
 
-	if (_tcsncmp(KERBEROS_SSP_NAME, name, ARRAYSIZE(KERBEROS_SSP_NAME)) != 0)
-		return nullptr;
 	return sspi_SecureHandleGetLowerPointer(phContext);
 }
 
