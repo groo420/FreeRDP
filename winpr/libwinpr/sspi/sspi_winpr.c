@@ -1126,6 +1126,10 @@ void sspi_ContextBufferFree(void* contextBuffer)
 				case QuerySecurityPackageInfoIndex:
 					FreeContextBuffer_QuerySecurityPackageInfo(contextBuffer);
 					break;
+
+				case ExportSecurityContextIndex:
+					free(contextBuffer);
+					break;
 				default:
 					break;
 			}
@@ -1409,7 +1413,9 @@ static SECURITY_STATUS SEC_ENTRY winpr_ImportSecurityContextW(SEC_WCHAR* pszPack
                                                               PSecBuffer pPackedContext,
                                                               HANDLE pToken, PCtxtHandle phContext)
 {
-	const SecurityFunctionTableW* table = sspi_GetSecurityFunctionTableWByHandle(phContext);
+	/* phContext is an output parameter, only the name identifies the package */
+	const SecurityFunctionTableW* table =
+	    pszPackage ? sspi_GetSecurityFunctionTableWByNameW(pszPackage) : nullptr;
 
 	if (!table)
 		return SEC_E_SECPKG_NOT_FOUND;
@@ -1429,7 +1435,9 @@ static SECURITY_STATUS SEC_ENTRY winpr_ImportSecurityContextA(SEC_CHAR* pszPacka
                                                               PSecBuffer pPackedContext,
                                                               HANDLE pToken, PCtxtHandle phContext)
 {
-	const SecurityFunctionTableA* table = sspi_GetSecurityFunctionTableAByHandle(phContext);
+	/* phContext is an output parameter, only the name identifies the package */
+	const SecurityFunctionTableA* table =
+	    pszPackage ? sspi_GetSecurityFunctionTableAByNameA(pszPackage) : nullptr;
 
 	if (!table)
 		return SEC_E_SECPKG_NOT_FOUND;

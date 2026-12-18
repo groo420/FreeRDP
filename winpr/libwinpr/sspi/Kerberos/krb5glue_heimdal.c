@@ -21,6 +21,8 @@
 #error "This file must only be included with HEIMDAL kerberos"
 #endif
 
+#include <errno.h>
+
 #include <winpr/endian.h>
 #include <winpr/wlog.h>
 #include <winpr/assert.h>
@@ -81,6 +83,57 @@ krb5_error_code krb5glue_update_keyset(krb5_context ctx, krb5_auth_context auth_
 		krb5_free_keyblock(ctx, keyblock);
 	}
 
+	return rv;
+}
+
+krb5_error_code krb5glue_export_subkey(krb5_context ctx, krb5_auth_context auth_ctx,
+                                       BOOL acceptor_key, INT32* enctype, BYTE** key,
+                                       size_t* length)
+{
+	krb5_keyblock* keyblock = nullptr;
+
+	WINPR_ASSERT(ctx);
+	WINPR_ASSERT(auth_ctx);
+	WINPR_ASSERT(enctype);
+	WINPR_ASSERT(key);
+	WINPR_ASSERT(length);
+
+	krb5_error_code rv = acceptor_key ? krb5_auth_con_getlocalsubkey(ctx, auth_ctx, &keyblock)
+	                                  : krb5_auth_con_getremotesubkey(ctx, auth_ctx, &keyblock);
+	if (rv)
+		return rv;
+	if (!keyblock)
+		return KRB5_NO_TKT_SUPPLIED;
+
+	*key = malloc(keyblock->keyvalue.length);
+	if (*key)
+	{
+		memcpy(*key, keyblock->keyvalue.data, keyblock->keyvalue.length);
+		*length = keyblock->keyvalue.length;
+		*enctype = keyblock->keytype;
+	}
+	else
+		rv = ENOMEM;
+
+	krb5_free_keyblock(ctx, keyblock);
+	return rv;
+}
+
+krb5_error_code krb5glue_import_key(krb5_context ctx, INT32 enctype, const BYTE* key, size_t length,
+                                    krb5glue_key* out)
+{
+	krb5_keyblock keyblock = WINPR_C_ARRAY_INIT;
+
+	WINPR_ASSERT(ctx);
+	WINPR_ASSERT(key);
+	WINPR_ASSERT(out);
+
+	krb5_error_code rv = krb5_keyblock_init(ctx, enctype, key, length, &keyblock);
+	if (rv)
+		return rv;
+
+	rv = krb5_crypto_init(ctx, &keyblock, ENCTYPE_NULL, out);
+	krb5_free_keyblock_contents(ctx, &keyblock);
 	return rv;
 }
 

@@ -96,6 +96,19 @@ struct krb5glue_keyset
 };
 
 void krb5glue_keys_free(krb5_context ctx, struct krb5glue_keyset* keyset);
+
+/** @brief Get a copy of one of the two subkeys an acceptor negotiated with its peer.
+ *
+ *  @param acceptor_key \b TRUE for the subkey the acceptor sent, \b FALSE for the initiator's
+ *  @param enctype The encryption type of the key
+ *  @param key The raw key, to be released with winpr_znfree
+ *  @param length The length of the key in bytes
+ */
+krb5_error_code krb5glue_export_subkey(krb5_context ctx, krb5_auth_context auth_ctx,
+                                       BOOL acceptor_key, INT32* enctype, BYTE** key,
+                                       size_t* length);
+krb5_error_code krb5glue_import_key(krb5_context ctx, INT32 enctype, const BYTE* key, size_t length,
+                                    krb5glue_key* out);
 krb5_error_code krb5glue_update_keyset(krb5_context ctx, krb5_auth_context auth_ctx, BOOL acceptor,
                                        struct krb5glue_keyset* keyset);
 krb5_error_code krb5glue_log_error(krb5_context ctx, krb5_data* msg, const char* tag);
