@@ -45,6 +45,7 @@
 #include <winpr/winsock.h>
 #include <winpr/schannel.h>
 #include <winpr/secapi.h>
+#include <winpr/stream.h>
 
 #include "kerberos.h"
 
@@ -88,6 +89,13 @@ const SecPkgInfoW KERBEROS_SecPkgInfoW = {
 #define KRB_TGT_REQ 16
 #define KRB_TGT_REP 17
 
+/* Layout of an exported context, all integers little endian:
+ * magic, version, flags, acceptor subkey used, local and remote sequence number, key enctype,
+ * then key, user and realm, each preceded by its length */
+#define KRB_PACKED_CONTEXT_MAGIC 0x4350524b /* KRPC */
+#define KRB_PACKED_CONTEXT_VERSION 1
+#define KRB_PACKED_CONTEXT_FIXED_SIZE (4ull * 4 + 2ull * 8 + 4ull * 4)
+
 enum KERBEROS_STATE
 {
 	KERBEROS_STATE_INITIAL,
@@ -121,6 +129,7 @@ struct s_KRB_CONTEXT
 	struct krb5glue_keyset keyset;
 	BOOL u2u;
 	char* targetHost;
+	SecPkgContext_AuthIdentity* peer; /**< The authenticated client of an imported context */
 };
 
 static const WinPrAsn1_OID kerberos_OID = { 9, (void*)"\x2a\x86\x48\x86\xf7\x12\x01\x02\x02" };
@@ -201,6 +210,8 @@ static void kerberos_ContextFree(KRB_CONTEXT* ctx, BOOL allocated)
 
 	free(ctx->targetHost);
 	ctx->targetHost = nullptr;
+	free(ctx->peer);
+	ctx->peer = nullptr;
 
 	if (ctx->credentials)
 	{
@@ -1640,6 +1651,88 @@ out:
 }
 #endif
 
+#ifdef WITH_KRB5
+WINPR_ATTR_NODISCARD
+static BOOL kerberos_read_packed_string(wStream* s, char* dst, size_t size)
+{
+	UINT32 length = 0;
+
+	if (!Stream_CheckAndLogRequiredLength(TAG, s, sizeof(UINT32)))
+		return FALSE;
+	Stream_Read_UINT32(s, length);
+	if ((length == 0) || (length >= size) || !Stream_CheckAndLogRequiredLength(TAG, s, length))
+		return FALSE;
+	if (memchr(Stream_ConstPointer(s), '\0', length))
+		return FALSE;
+	Stream_Read(s, dst, length);
+	dst[length] = '\0';
+	return TRUE;
+}
+
+/* Set up a fresh acceptor context from the output of kerberos_ExportSecurityContext */
+WINPR_ATTR_NODISCARD
+static SECURITY_STATUS kerberos_unpack_context(KRB_CONTEXT* context, const SecBuffer* packed)
+{
+	UINT32 magic = 0;
+	UINT32 version = 0;
+	UINT32 flags = 0;
+	UINT32 acceptor_key = 0;
+	UINT64 local_seq = 0;
+	UINT64 remote_seq = 0;
+	INT32 enctype = 0;
+	UINT32 length = 0;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(context->credentials);
+	WINPR_ASSERT(!context->peer);
+
+	if (!packed || !packed->pvBuffer)
+		return SEC_E_INVALID_TOKEN;
+
+	wStream* s = Stream_StaticConstInit(&sbuffer, packed->pvBuffer, packed->cbBuffer);
+	if (!Stream_CheckAndLogRequiredLength(TAG, s, KRB_PACKED_CONTEXT_FIXED_SIZE))
+		return SEC_E_INVALID_TOKEN;
+
+	Stream_Read_UINT32(s, magic);
+	Stream_Read_UINT32(s, version);
+	Stream_Read_UINT32(s, flags);
+	Stream_Read_UINT32(s, acceptor_key);
+	Stream_Read_UINT64(s, local_seq);
+	Stream_Read_UINT64(s, remote_seq);
+	Stream_Read_INT32(s, enctype);
+	Stream_Read_UINT32(s, length);
+	if ((magic != KRB_PACKED_CONTEXT_MAGIC) || (version != KRB_PACKED_CONTEXT_VERSION) ||
+	    (acceptor_key > 1) || !Stream_CheckAndLogRequiredLength(TAG, s, length))
+		return SEC_E_INVALID_TOKEN;
+
+	const BYTE* key = Stream_ConstPointer(s);
+	Stream_Seek(s, length);
+
+	SecPkgContext_AuthIdentity* peer = calloc(1, sizeof(SecPkgContext_AuthIdentity));
+	if (!peer)
+		return SEC_E_INSUFFICIENT_MEMORY;
+
+	if (!kerberos_read_packed_string(s, peer->User, sizeof(peer->User)) ||
+	    !kerberos_read_packed_string(s, peer->Domain, sizeof(peer->Domain)) ||
+	    (Stream_GetRemainingLength(s) != 0) ||
+	    krb_log_exec(krb5glue_import_key, context->credentials->ctx, enctype, key, length,
+	                 acceptor_key ? &context->keyset.acceptor_key : &context->keyset.initiator_key))
+	{
+		free(peer);
+		return SEC_E_INVALID_TOKEN;
+	}
+
+	context->peer = peer;
+	context->acceptor = TRUE;
+	context->flags = flags;
+	context->local_seq = local_seq;
+	context->remote_seq = remote_seq;
+	context->state = KERBEROS_STATE_FINAL;
+	return SEC_E_OK;
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static SECURITY_STATUS SEC_ENTRY kerberos_AcceptSecurityContext(
     WINPR_ATTR_UNUSED PCredHandle phCredential, WINPR_ATTR_UNUSED PCtxtHandle phContext,
@@ -1893,7 +1986,6 @@ static SECURITY_STATUS kerberos_ATTR_SIZES(KRB_CONTEXT* context, KRB_CREDENTIALS
 	krb5glue_key key = nullptr;
 
 	WINPR_ASSERT(context);
-	WINPR_ASSERT(context->auth_ctx);
 
 	/* The MaxTokenSize by default is 12,000 bytes. This has been the default value
 	 * since Windows 2000 SP2 and still remains in Windows 7 and Windows 2008 R2.
@@ -1948,11 +2040,17 @@ static SECURITY_STATUS kerberos_ATTR_AUTH_IDENTITY(KRB_CONTEXT* context,
 	const SecPkgContext_AuthIdentity empty = WINPR_C_ARRAY_INIT;
 
 	WINPR_ASSERT(context);
-	WINPR_ASSERT(context->auth_ctx);
 	WINPR_ASSERT(credentials);
 
 	WINPR_ASSERT(AuthIdentity);
+	if (context->peer)
+	{
+		*AuthIdentity = *context->peer;
+		return SEC_E_OK;
+	}
+
 	*AuthIdentity = empty;
+	WINPR_ASSERT(context->auth_ctx);
 
 	krb5glue_authenticator authenticator = nullptr;
 	krb5_error_code rv = krb_log_exec(krb5_auth_con_getauthenticator, credentials->ctx,
@@ -2742,6 +2840,140 @@ static SECURITY_STATUS SEC_ENTRY kerberos_VerifySignature(WINPR_ATTR_UNUSED PCtx
 #endif
 }
 
+/* Only what is needed to protect messages is exported. The session key of the ticket is not: it
+ * would allow to authenticate to the service again in the name of the client. */
+WINPR_ATTR_NODISCARD
+static SECURITY_STATUS SEC_ENTRY kerberos_ExportSecurityContext(
+    WINPR_ATTR_UNUSED PCtxtHandle phContext, WINPR_ATTR_UNUSED ULONG fFlags,
+    WINPR_ATTR_UNUSED PSecBuffer pPackedContext, WINPR_ATTR_UNUSED HANDLE* pToken)
+{
+#ifdef WITH_KRB5
+	SecPkgContext_AuthIdentity peer = WINPR_C_ARRAY_INIT;
+	INT32 enctype = 0;
+	BYTE* key = nullptr;
+	size_t key_length = 0;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+
+	KRB_CONTEXT* context = get_context(phContext);
+	if (!context)
+		return SEC_E_INVALID_HANDLE;
+	if (!pPackedContext)
+		return SEC_E_INVALID_PARAMETER;
+	if (fFlags || !context->acceptor || !context->auth_ctx ||
+	    (context->state != KERBEROS_STATE_FINAL))
+		return SEC_E_UNSUPPORTED_FUNCTION;
+
+	/* Same precedence as get_key */
+	const BOOL acceptor_key = context->keyset.acceptor_key != nullptr;
+	if (!acceptor_key && !context->keyset.initiator_key)
+	{
+		WLog_ERR(TAG, "Context is protected by the session key of the ticket, not exporting it");
+		return SEC_E_UNSUPPORTED_FUNCTION;
+	}
+
+	const SECURITY_STATUS status = kerberos_ATTR_AUTH_IDENTITY(context, context->credentials, &peer);
+	if (status != SEC_E_OK)
+		return status;
+
+	if (krb_log_exec(krb5glue_export_subkey, context->credentials->ctx, context->auth_ctx,
+	                 acceptor_key, &enctype, &key, &key_length))
+		return SEC_E_INTERNAL_ERROR;
+
+	const size_t user_length = strnlen(peer.User, sizeof(peer.User));
+	const size_t realm_length = strnlen(peer.Domain, sizeof(peer.Domain));
+	const size_t size = KRB_PACKED_CONTEXT_FIXED_SIZE + key_length + user_length + realm_length;
+	BYTE* packed = sspi_ContextBufferAlloc(ExportSecurityContextIndex, size);
+	if (!packed)
+	{
+		winpr_znfree(key, key_length);
+		return SEC_E_INSUFFICIENT_MEMORY;
+	}
+
+	wStream* s = Stream_StaticInit(&sbuffer, packed, size);
+	Stream_Write_UINT32(s, KRB_PACKED_CONTEXT_MAGIC);
+	Stream_Write_UINT32(s, KRB_PACKED_CONTEXT_VERSION);
+	Stream_Write_UINT32(s, context->flags);
+	Stream_Write_UINT32(s, acceptor_key ? 1 : 0);
+	Stream_Write_UINT64(s, context->local_seq);
+	Stream_Write_UINT64(s, context->remote_seq);
+	Stream_Write_INT32(s, enctype);
+	Stream_Write_UINT32(s, WINPR_ASSERTING_INT_CAST(UINT32, key_length));
+	Stream_Write(s, key, key_length);
+	Stream_Write_UINT32(s, WINPR_ASSERTING_INT_CAST(UINT32, user_length));
+	Stream_Write(s, peer.User, user_length);
+	Stream_Write_UINT32(s, WINPR_ASSERTING_INT_CAST(UINT32, realm_length));
+	Stream_Write(s, peer.Domain, realm_length);
+	winpr_znfree(key, key_length);
+
+	pPackedContext->BufferType = SECBUFFER_TOKEN;
+	pPackedContext->cbBuffer = WINPR_ASSERTING_INT_CAST(UINT32, size);
+	pPackedContext->pvBuffer = packed;
+	if (pToken)
+		*pToken = nullptr;
+	return SEC_E_OK;
+#else
+	return SEC_E_UNSUPPORTED_FUNCTION;
+#endif
+}
+
+WINPR_ATTR_NODISCARD
+static SECURITY_STATUS kerberos_import_context(WINPR_ATTR_UNUSED PSecBuffer pPackedContext,
+                                               WINPR_ATTR_UNUSED PCtxtHandle phContext)
+{
+#ifdef WITH_KRB5
+	if (!phContext)
+		return SEC_E_INVALID_HANDLE;
+	sspi_SecureHandleInvalidate(phContext);
+
+	KRB_CREDENTIALS* credentials = calloc(1, sizeof(KRB_CREDENTIALS));
+	if (!credentials)
+		return SEC_E_INSUFFICIENT_MEMORY;
+	if (krb_log_exec_ptr(krb5_init_context, &credentials->ctx))
+	{
+		free(credentials);
+		return SEC_E_INTERNAL_ERROR;
+	}
+
+	/* The context holds the only reference */
+	KRB_CONTEXT* context = kerberos_ContextNew(credentials);
+	if (!context)
+	{
+		krb5_free_context(credentials->ctx);
+		free(credentials);
+		return SEC_E_INSUFFICIENT_MEMORY;
+	}
+
+	const SECURITY_STATUS status = kerberos_unpack_context(context, pPackedContext);
+	if (status != SEC_E_OK)
+	{
+		kerberos_ContextFree(context, TRUE);
+		return status;
+	}
+
+	sspi_SecureHandleSetLowerPointer(phContext, context);
+	sspi_SecureHandleSetPackageId(phContext, SSPI_PACKAGE_KERBEROS);
+	return SEC_E_OK;
+#else
+	return SEC_E_UNSUPPORTED_FUNCTION;
+#endif
+}
+
+WINPR_ATTR_NODISCARD
+static SECURITY_STATUS SEC_ENTRY kerberos_ImportSecurityContextA(
+    WINPR_ATTR_UNUSED SEC_CHAR* pszPackage, PSecBuffer pPackedContext,
+    WINPR_ATTR_UNUSED HANDLE pToken, PCtxtHandle phContext)
+{
+	return kerberos_import_context(pPackedContext, phContext);
+}
+
+WINPR_ATTR_NODISCARD
+static SECURITY_STATUS SEC_ENTRY kerberos_ImportSecurityContextW(
+    WINPR_ATTR_UNUSED SEC_WCHAR* pszPackage, PSecBuffer pPackedContext,
+    WINPR_ATTR_UNUSED HANDLE pToken, PCtxtHandle phContext)
+{
+	return kerberos_import_context(pPackedContext, phContext);
+}
+
 const SecurityFunctionTableA KERBEROS_SecurityFunctionTableA = {
 	3,                                    /* dwVersion */
 	nullptr,                              /* EnumerateSecurityPackages */
@@ -2763,8 +2995,8 @@ const SecurityFunctionTableA KERBEROS_SecurityFunctionTableA = {
 	nullptr,                              /* QuerySecurityPackageInfo */
 	nullptr,                              /* Reserved3 */
 	nullptr,                              /* Reserved4 */
-	nullptr,                              /* ExportSecurityContext */
-	nullptr,                              /* ImportSecurityContext */
+	kerberos_ExportSecurityContext,       /* ExportSecurityContext */
+	kerberos_ImportSecurityContextA,      /* ImportSecurityContext */
 	nullptr,                              /* AddCredentials */
 	nullptr,                              /* Reserved8 */
 	nullptr,                              /* QuerySecurityContextToken */
@@ -2795,8 +3027,8 @@ const SecurityFunctionTableW KERBEROS_SecurityFunctionTableW = {
 	nullptr,                              /* QuerySecurityPackageInfo */
 	nullptr,                              /* Reserved3 */
 	nullptr,                              /* Reserved4 */
-	nullptr,                              /* ExportSecurityContext */
-	nullptr,                              /* ImportSecurityContext */
+	kerberos_ExportSecurityContext,       /* ExportSecurityContext */
+	kerberos_ImportSecurityContextW,      /* ImportSecurityContext */
 	nullptr,                              /* AddCredentials */
 	nullptr,                              /* Reserved8 */
 	nullptr,                              /* QuerySecurityContextToken */
